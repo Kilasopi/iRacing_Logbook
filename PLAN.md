@@ -109,43 +109,59 @@ Personal iRacing app, harvested from [pit-wall](../pit-wall). Planned 2026-12-13
 Repo: `~/Programming/iRacing_Logbook`. Layout: `relay/`, `dashboard/`, `db/`, plus `.env`, `.env.example` and `docker-compose.yml` at the root.
 npm package names must be lowercase, for example `iracing-logbook-relay`.
 
-### Step 1: Repo and environment
-- [ ] `git init`, and copy `.gitignore`, `.dockerignore` and `LICENSE` from pit-wall. Check that `.gitignore` still covers `.env` and `node_modules`.
-- [ ] New `.env.example`:
+### Step 1: Repo and environment (done 2026-12-13)
+- [x] `git init`, and copy `.gitignore`, `.dockerignore` and `LICENSE` from pit-wall. Check that `.gitignore` still covers `.env` and `node_modules`.
+- [x] New `.env.example`:
   - Keep `DATABASE_URL` (same Neon URL), `JWT_SECRET` (new value), `GARAGE61_ACCESS_TOKEN` and `DASHBOARD_URL`.
   - Ports: `PORT=4200`, dashboard 5174.
   - Add placeholder `IRACING_CLIENT_ID` and `IRACING_CLIENT_SECRET`.
   - Drop `IRACING_EMAIL`/`PASSWORD` (dead), `AGENT_*` and `DISCORD_*`.
+  - `DASHBOARD_URL` isn't read by anything yet (pit-wall's relay never used it). Kept for CORS later.
+- [x] Real `.env` with a newly generated `JWT_SECRET`, not pit-wall's.
 
-### Step 2: Database (`db/`)
-- [ ] Copy `db/migrate.js` and `db/package.json` from pit-wall, and make the `personal` schema changes from Part 2.
-- [ ] **Don't copy** `schema.sql` or any of pit-wall's 27 migrations.
-- [ ] Write the first migrations:
+### Step 2: Database (`db/`) (done 2026-12-13)
+- [x] Copy `db/migrate.js` and `db/package.json` from pit-wall, and make the `personal` schema changes from Part 2.
+  - The runner itself runs `CREATE SCHEMA IF NOT EXISTS personal` before creating `personal.schema_migrations`, so `001` is a no-op that documents the schema.
+- [x] **Don't copy** `schema.sql` or any of pit-wall's 27 migrations.
+- [x] Write the first migrations:
   - `001_create_personal_schema.sql`
-  - `002_favourite_series.sql` (`series_id` or `series_name`, `added_at`)
-  - `003_series_schedule.sql` (series, week, track, start times, duration)
-- [ ] Run `npm run migrate`, then check:
+  - `002_favourite_series.sql`: `series_name TEXT PRIMARY KEY`, `added_at`. Keyed by name because the schedule PDF has no series IDs.
+  - `003_series_schedule.sql`: one row per series per week. `series_name`, `category`, `week_start DATE`, `week`, `track`, `length_minutes` and `length_laps` (both nullable, one or the other), `car_classes TEXT[]`, `start_times TIMESTAMPTZ[]`, `updated_at`, and `UNIQUE (series_name, week_start)` for the refresh upsert.
+  - `004_series_cadence.sql`: `interval_minutes`, `offsets_minutes INTEGER[]` and `cadence_text` (see the cadence notes in Step 3).
+  - Never edit an applied migration. Add a new one instead.
+- [x] Run `npm run migrate`, then check:
   - only `personal.*` objects appear
   - `public.schema_migrations` is unchanged
-  - pit-wall's `db/` still says "No pending migrations."
+  - pit-wall's `db/` still says "No pending migrations." (27 files, 27 recorded rows)
 
 ### Step 3: Relay (`relay/`)
-- [ ] Copy as-is from pit-wall: `garage61.js`, `iRacingScheduleScraper.js`, `Dockerfile`, and optionally `specialEventsScraper.js`.
-- [ ] `package.json`:
-  - Keep express, cors, pg, dotenv, bcrypt, jsonwebtoken and pdf-parse.
-  - Keep cheerio only with special events.
-  - Drop `ws` and `simple-oauth2`.
-- [ ] New `server.js`, built from pieces of **pit-wall's `relay/server.js`**:
-  - **Keep** lines 1–86: dotenv, express, the pool with Neon SSL handling, `POST /api/auth/login` and `requireAuth`. Point the login query at `public.users`.
-  - **Drop** `register` (single user) and the WebSocket server and `broadcastToDashboards` (about lines 155–183). Use a plain `app.listen`.
-  - **Adapt** the schedule refresh block (about lines 374–428):
-    - remove the 160-minute filter (`qualifies()` in the scraper)
-    - write to `personal.series_schedule`
-    - add `GET /api/schedule?week=` and favourite-series CRUD routes
-  - **Optional:** the special events block (about lines 457–587), writing to `personal.*`.
-  - **Rework** the Garage61 route (around line 1164) for "my laps".
-  - **Drop** all team routes: drivers, entry-drivers, session-history, signups, teams, votes, locks, availability blocks, roster, race-settings, registered-races, claim-driver.
-  - Put routes in `relay/routes/*.js` from the start.
+- [x] Copy as-is from pit-wall: `garage61.js`, `iRacingScheduleScraper.js`, `Dockerfile` (now `EXPOSE 4200`) and `specialEventsScraper.js`.
+- [x] `package.json`: named `iracing-logbook-relay`, `main: server.js`, `start` and `dev` (nodemon) scripts.
+  - Keep express, cors, pg, dotenv, bcrypt, jsonwebtoken, pdf-parse and cheerio (needed by `specialEventsScraper.js`).
+  - **Decided 2026-12-13:** keep `ws` and `simple-oauth2` for the special events work, though nothing requires them yet.
+- [x] Structure (done 2026-12-13):
+  - `server.js`: dotenv first, express, cors, mounts routers, `app.listen(PORT || 4200)`.
+  - `db.js`: the pool with Neon SSL handling (matches `sslmode=require` or `verify-full`).
+  - `auth.js`: `POST /api/auth/login` (reads `public.users` only; 400 if username or password is missing) and `requireAuth`.
+  - `routes/*.js`: one `express.Router()` per feature, requiring `pool` from `../db`, mounted behind `requireAuth`.
+  - **Dropped** `register` (it wrote to `public.users`), the WebSocket server and `broadcastToDashboards`, and every team route.
+- [x] Login works with the existing pit-wall account. Usernames are case-sensitive (`Kilasopi`).
+- [x] `routes/favourites.js`: `GET`, `POST` (201 new, 200 existing, 400 blank) and `DELETE /api/favourites/:seriesName` (204, 404) on `personal.favourite_series`.
+- [ ] **Scraper rewrite** (`iRacingScheduleScraper.js`), checked against the 2027 S1 preliminary PDF (140 series):
+  1. Drop blank lines and the `-- N of M --` page markers (180 of them, some in the middle of blocks).
+  2. Split into sections on the six exact heading lines: `OVAL`, `SPORTS CAR`, `FORMULA CAR`, `DIRT OVAL`, `DIRT ROAD`, `UNRANKED`. Match only these. `SRX` on its own line is a car name, not a heading.
+  3. Split sections into series on `/\d{4} Season/`, not the hardcoded `"2026 Season"`. Skip `X Class Series (...)` subheadings.
+  4. Series name: remove only `\d{4} Season( \d+)?` and stray dashes. **Keep "Fixed"**, normalised to `Name - Fixed`, because fixed and open versions are separate series and would collide on the unique key.
+  5. Cars: from the title line to the `-->` ratings line. Cadence: the line after `-->` (it doesn't always start with "Races").
+  6. Weeks: `Week N (YYYY-MM-DD) Track`. Return `anchorDate` for `week_start`. Join each week block into one string and read `/(\d+)\s+laps\b/` and `/(\d+)\s+mins\b/`. The `(YYYY-MM-DD HH:MM 1x)` line is the in-game date, not the race time.
+  7. Cadence: about 40 formats. Interval lines go to `interval_minutes` + `offsets_minutes`; fixed-day lines go to `start_times`; anything unparsed keeps only `cadence_text` and gets logged.
+     - **Offsets count from 00:00 GMT within one interval.** "every 30 min at :15 and :45" is 60 with `{15,45}`. "every odd 2 hours on the hour" is 120 with `{60}`.
+  8. Remove `qualifies()`, and send `User-Agent: iracing-logbook/1.0`.
+  - Test against a saved text dump of the PDF before fetching the live one.
+- [ ] Schedule refresh: fetch at startup and once a day, upsert into `personal.series_schedule` with `ON CONFLICT (series_name, week_start)`.
+- [ ] `routes/schedule.js`: `GET /api/schedule?week=&category=`, with a favourites-only option.
+- [ ] **Optional:** special events (pit-wall lines 457–587), writing to `personal.*`.
+- [ ] **Rework** the Garage61 route (pit-wall line 1164) for "my laps".
 
 ### Step 4: Dashboard (`dashboard/`)
 - [ ] Copy the scaffold:
@@ -169,6 +185,8 @@ npm package names must be lowercase, for example `iracing-logbook-relay`.
 
 ### Step 5: Compose and launch
 - [ ] `docker-compose.yml`: only `relay` and `dashboard`, on the new ports.
+  - Pass variables with `env_file: .env`. Inside the container, `server.js` looks for `/.env`, which won't exist, and dotenv quietly skips it.
+  - If the build context is `./relay`, add a `relay/.dockerignore` with `node_modules`. The root `.dockerignore` doesn't apply there.
 - [ ] Cloudflared only if remote access is wanted, with its own hostname.
 - [ ] `.claude/launch.json` with `dashboard` and `relay` on the new ports.
 
@@ -202,14 +220,22 @@ npm package names must be lowercase, for example `iracing-logbook-relay`.
 ## Verification
 - **DB:** `npm run migrate` creates only `personal.*` objects, and pit-wall's migrations still show nothing pending.
 - **Relay:**
-  - logging in with the existing pit-wall account works
-  - `GET /api/schedule` returns this week, including series shorter than 160 minutes
+  - [x] logging in with the existing pit-wall account works
+  - [x] favourites can be added, listed and removed, and need a token
+  - `GET /api/schedule` returns this week, including series shorter than 160 minutes, from every category
   - the Garage61 route returns my laps
 - **Dashboard:**
   - the new dashboard (5174) and pit-wall's (5173) both load side by side
   - login, the schedule page and favourite filtering work
   - there are no requests to the agent websocket
 - **Isolation:** after one refresh cycle of both relays, `public.race_events` still holds only endurance events, and `personal.series_schedule` holds everything.
+
+## Open questions
+- "every 2 hours at :15" doesn't say even or odd hours. Assume even (from 00:00 GMT) and check against the in-game race list.
+- Store `UNRANKED` as its own category, or skip it?
+- pit-wall's scraper hardcodes `"2026 Season"` and will find nothing once 2027 S1 is live. Port the `/\d{4} Season/` fix there too (Part 2, rule 6).
+- Case-insensitive login (`lower(username) = lower($1)`)? Only safe if pit-wall can't have two usernames differing by case.
+- Switch `DATABASE_URL` to `sslmode=verify-full`? `db.js` already handles it, and it silences the `pg` warning.
 
 ## Sources
 - [iRacing: OAuth Client Credentials](https://support.iracing.com/support/solutions/articles/31000177790-oauth-client-credentials)
