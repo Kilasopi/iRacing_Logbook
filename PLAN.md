@@ -67,14 +67,14 @@ Personal iRacing app, harvested from [pit-wall](../pit-wall). Planned 2026-12-13
 **Schedule scraping is fine.**
 - pit-wall's scraper reads iRacing's **public** season PDF (`members-assets.iracing.com/public/schedulepdf/SeasonSchedule.pdf`) with no login.
 - Tidy-ups for the harvested copy:
-  - refresh once a day
+  - refresh once a day (skip when the `ETag` hasn't changed)
   - use an honest User-Agent, for example `iracing-logbook/1.0`, instead of a spoofed `Mozilla/5.0`
 
 **Action:** request a personal `password_limited` client through the forum thread linked from the support article (forums.iracing.com/discussion/93956), and subscribe to it.
 
 | Feature | Blocked? | Route available now |
 |---|---|---|
-| This week's schedule and favourite series | **No** | The harvested `iRacingScheduleScraper.js` with the 160-minute filter removed |
+| This week's schedule and favourite series | **No** | The rewritten `iRacingScheduleScraper.js` (Step 3): every series, every season |
 | iRating and SR history | For past races | `.ibt` from now on; the API later (results carry iR/SR before and after) |
 | Past results, laps, incidents | For past races | Garage61 and `.ibt` from now on |
 | "Where I went wrong" | Partly | Garage61 and `.ibt` now; the official `lap_data` and `event_log` later |
@@ -125,7 +125,7 @@ npm package names must be lowercase, for example `iracing-logbook-relay`.
 - [x] **Don't copy** `schema.sql` or any of pit-wall's 27 migrations.
 - [x] Write the first migrations:
   - `001_create_personal_schema.sql`
-  - `002_favourite_series.sql`: `series_name TEXT PRIMARY KEY`, `added_at`. Keyed by name because the schedule PDF has no series IDs.
+  - `002_favourite_series.sql`: `series_name TEXT PRIMARY KEY`, `added_at`. Keyed by name because the schedule PDF has no series IDs (its links carry season IDs, which change every season). From migration 005 on, `series_name` holds the series key from Step 3, not the raw title.
   - `003_series_schedule.sql`: one row per series per week. `series_name`, `category`, `week_start DATE`, `week`, `track`, `length_minutes` and `length_laps` (both nullable, one or the other), `car_classes TEXT[]`, `start_times TIMESTAMPTZ[]`, `updated_at`, and `UNIQUE (series_name, week_start)` for the refresh upsert.
   - `004_series_cadence.sql`: `interval_minutes`, `offsets_minutes INTEGER[]` and `cadence_text` (see the cadence notes in Step 3).
   - Never edit an applied migration. Add a new one instead.
@@ -147,18 +147,52 @@ npm package names must be lowercase, for example `iracing-logbook-relay`.
   - **Dropped** `register` (it wrote to `public.users`), the WebSocket server and `broadcastToDashboards`, and every team route.
 - [x] Login works with the existing pit-wall account. Usernames are case-sensitive (`Kilasopi`).
 - [x] `routes/favourites.js`: `GET`, `POST` (201 new, 200 existing, 400 blank) and `DELETE /api/favourites/:seriesName` (204, 404) on `personal.favourite_series`.
-- [ ] **Scraper rewrite** (`iRacingScheduleScraper.js`), checked against the 2027 S1 preliminary PDF (140 series):
-  1. Drop blank lines and the `-- N of M --` page markers (180 of them, some in the middle of blocks).
-  2. Split into sections on the six exact heading lines: `OVAL`, `SPORTS CAR`, `FORMULA CAR`, `DIRT OVAL`, `DIRT ROAD`, `UNRANKED`. Match only these. `SRX` on its own line is a car name, not a heading.
-  3. Split sections into series on `/\d{4} Season/`, not the hardcoded `"2026 Season"`. Skip `X Class Series (...)` subheadings.
-  4. Series name: remove only `\d{4} Season( \d+)?` and stray dashes. **Keep "Fixed"**, normalised to `Name - Fixed`, because fixed and open versions are separate series and would collide on the unique key.
-  5. Cars: from the title line to the `-->` ratings line. Cadence: the line after `-->` (it doesn't always start with "Races").
-  6. Weeks: `Week N (YYYY-MM-DD) Track`. Return `anchorDate` for `week_start`. Join each week block into one string and read `/(\d+)\s+laps\b/` and `/(\d+)\s+mins\b/`. The `(YYYY-MM-DD HH:MM 1x)` line is the in-game date, not the race time.
-  7. Cadence: about 40 formats. Interval lines go to `interval_minutes` + `offsets_minutes`; fixed-day lines go to `start_times`; anything unparsed keeps only `cadence_text` and gets logged.
+- [ ] **Scraper rewrite** (`iRacingScheduleScraper.js`). **This now blocks the whole schedule:** the final 2027 S1 PDF went live on 2026-12-15 (Last-Modified 16:10 GMT, 150 series). The current scraper only matches `"2026 Season"`, only reads `SPORTS CAR`, and keeps only races of 160 minutes or more, so it finds almost nothing. It has to work for **any season and every series**, because series come and go between seasons. Checked on 2026-12-15 against both the 2026 S4 PDF (155 series) and the 2027 S1 PDF (150 series):
+  1. **Clean the lines.** Trim them, then drop blank lines and the `-- N of M --` page markers. Only drop a bare-number line (the page number) when it comes **right before** a page marker.
+     - Endurance lengths are written the same way: `180` on one line, `mins` on the next. Dropping every number-only line loses every endurance length.
+  2. **Take series titles from the table of contents, not a `Season` regex.**
+     - The contents are the lines before the first exact `OVAL` line that contain dot leaders (`. . .`). Strip the dots and the trailing page number from each.
+     - Those lines give, in order: section headings (the six below), `X Class Series (SECTION)` subheadings, then series titles. Category and class come from that order.
+     - Then split the body on **exact matches** of those titles. In both PDFs every title matched exactly one body line, with none missing and none duplicated.
+     - **Why:** some titles have no `\d{4} Season`, so a regex split misses them. Their weeks then get stuck onto the previous series: Porsche Esports Supercup's May–June 2026 weeks ended up on the end of LMP3 Trophy. Titles that break a regex:
+       - `Porsche Esports Supercup Global Open Qualifiers` (no year, in both PDFs)
+       - `2026 THE Production Car Challenge` (year first)
+       - `2026 iRacing Chili Bowl Nationals Presented by SimpleTire`
+       - `AMSOIL USAC Sprint Car 2027 - Season 1` (dash before "Season")
+  3. **Sections:** the six exact heading lines are `OVAL`, `SPORTS CAR`, `FORMULA CAR`, `DIRT OVAL`, `DIRT ROAD` and `UNRANKED`. `SRX` on its own line is a car name, not a heading.
+  4. **Two names per series:** keep the full PDF title for display, and build a **series key** for matching (favourites, and the same series across seasons). A key built this way matched 148 series across S4 and S1 with no collisions. In this order:
+     1. Normalise every dash to ` - `, for example `Formula C -Dallara F3 Series by Thrustmaster-2027 Season 1-Fixed`.
+     2. Remove `\d{4}\s*-?\s*Season(\s+\d+)?` and a leading year (`2026 THE Production Car Challenge`).
+     3. Remove `by …` and `Presented by …` up to the next ` - ` or the end of the title. Sponsors change between seasons: Mini Stock Rookie and Micro Sprint Rookie dropped "by Thrustmaster", Formula Vee dropped "by trophi.ai", Super Formula Lights dropped "by RSS", and Dallara F3 added "by Thrustmaster".
+     4. Remove **every** `Fixed`, then add one ` - Fixed` back if there was one. `NASCAR Tour Modified Series - Fixed - 2026 Season 4 - Fixed` has it twice. Open and fixed versions are separate series.
+     5. Keep words that come after "Season" in year-long series. `NASCAR iRacing Series - 2026 Season Open` and `… Season Fixed` are two series, and so are the `- Lates` and other WoO PQS variants.
+     6. Collapse stray dashes and spaces.
+  5. **Cars:** from the title line to the `-->` ratings line. **Cadence:** the line after `-->`, which doesn't always start with "Races".
+  6. **Weeks:** `Week N (YYYY-MM-DD) Track`.
+     - Each week starts at **00:00 GMT on its date** and ends where the next week starts, not 7 days later. Endurance series date their weeks on the race weekend (Fri 18 or Sat 19 Dec), not Tuesday.
+     - For the length, join the week block into one string and read `/(\d+)\s+laps\b/` and `/(\d+)\s+mins\b/`.
+     - The `(YYYY-MM-DD HH:MM 1x)` line is the in-game date, not the race time.
+     - A wrapped track name continues on the next line, before the `(` in-game-date line.
+  7. **Cars or tracks that change per week:** Ring Meister and Draft Master change cars every week (Draft Master changes tracks too).
+     - Ring Meister's series car line reads `See race week for cars in use that week.`. The week's cars sit between the `Week N` line and the `(` in-game-date line, where a wrapped track name would go: week 1 is `…Nordschleife - Industriefahrten` then `Radical SR10`.
+     - When the series car line says "See race week", treat those in-between lines as that week's `car_classes`, not as track text.
+     - Draft Master uses the same layout (checked). Its week cars wrap across several lines, for example `[Legacy] NASCAR Cup Chevrolet Impala COT -` then `2009`, so join them before splitting on commas.
+  8. **Cadence:** about 40 formats. Interval lines go to `interval_minutes` + `offsets_minutes`; fixed-day lines go to `start_times`; anything unparsed keeps only `cadence_text` and gets logged.
      - **Offsets count from 00:00 GMT within one interval.** "every 30 min at :15 and :45" is 60 with `{15,45}`. "every odd 2 hours on the hour" is 120 with `{60}`.
-  8. Remove `qualifies()`, and send `User-Agent: iracing-logbook/1.0`.
-  - Test against a saved text dump of the PDF before fetching the live one.
-- [ ] Schedule refresh: fetch at startup and once a day, upsert into `personal.series_schedule` with `ON CONFLICT (series_name, week_start)`.
+     - Wording seen: `:15 & :45`, `:15 and :45 past`, `at :15 after`, `Races on every hour on the hour | Qualifying every hour at :30`, `Open Qualifier every hour at :15 after - Race every hour at :45 after`, `every other Saturday at …` (every other weekend), and `Races on Wednesday and Saturdays at 14 and 19 GMT`.
+  9. **Never use the year in a title to filter.** 2027 S1 weeks 1–3 are 15, 22 and 29 Dec **2026**. Some leftover `2026 Season` series are still in the 2027 S1 PDF with only past weeks (Nürburgring Endurance Championship, Creventic, DTM), and filtering by date drops those on its own.
+  10. Remove `qualifies()`, and send `User-Agent: iracing-logbook/1.0`.
+  - **Optional season ID:** each series title in the PDF links to `members-ng.iracing.com/web/racing/official/series-list/<id>/go-racing` (150 links, ids around 6706–6711). The id is most likely a **season** id, so it changes every season and can't be the key across seasons.
+    - pdf-parse 2.4.5's `getPageLinks()` crashes (`t.getViewport is not a function`). Searching the raw PDF bytes for `/URI(...)` works.
+  - **Logos are not in the PDF.** It has one image, the page-1 banner. They're on `iracing.com/series/` as `s100.iracing.com/wp-content/uploads/YYYY/MM/<slug>-feature.jpg`, linked from `iracing.com/series/<slug>/` pages. The filenames are typed by hand and there's no numeric id, so match by name. Plan: a small hand-kept map for favourite series only. Season pages exist at `iracing.com/seasons/2027-s1/` (not looked at yet).
+  - **Test fixtures:** test against saved text dumps of the S4 and 2027 S1 PDFs before fetching the live one. Expect 155 and 150 series, with every contents title found once in the body.
+- [ ] **Migration 005** (don't edit 002/003, they're applied): add `series_title TEXT` (the full PDF title, for display) to `personal.series_schedule`, and store the series key in `series_name`.
+  - Favourites keep only the key. A favourite that isn't running this season shows as "not running this season" and is never deleted.
+  - Old weeks stay as history, so the key also makes "this series over past seasons" possible.
+  - Optionally add a `season` label (for example `2027 S1`) and the season id.
+- [ ] Schedule refresh: fetch at startup and **once a day**, upsert into `personal.series_schedule` with `ON CONFLICT (series_name, week_start)`.
+  - Daily rather than weekly, because iRacing re-issues the PDF (it changed on 2026-12-15, the day the season started).
+  - Send the stored `ETag` (`If-None-Match`) or compare it, and skip parsing when nothing changed. The PDF is about 500 KB.
 - [ ] `routes/schedule.js`: `GET /api/schedule?week=&category=`, with a favourites-only option.
 - [ ] **Optional:** special events (pit-wall lines 457–587), writing to `personal.*`.
 - [ ] **Rework** the Garage61 route (pit-wall line 1164) for "my laps".
@@ -223,6 +257,11 @@ npm package names must be lowercase, for example `iracing-logbook-relay`.
   - [x] logging in with the existing pit-wall account works
   - [x] favourites can be added, listed and removed, and need a token
   - `GET /api/schedule` returns this week, including series shorter than 160 minutes, from every category
+  - the scraper finds 155 series in the 2026 S4 dump and 150 in the 2027 S1 dump, including the four titles without `\d{4} Season`
+  - LMP3 Trophy has exactly 12 weeks (no Porsche Esports Supercup weeks stuck on the end)
+  - endurance series have their lengths (GT Endurance 180 min, IMSA Endurance 160 min, Production Endurance 120 min)
+  - Ring Meister and Draft Master rows have the week's cars, and the track names have no car text in them
+  - a series whose sponsor changed (for example Formula Vee, "by trophi.ai" in S4 and none in S1) keeps the same key across the two seasons
   - the Garage61 route returns my laps
 - **Dashboard:**
   - the new dashboard (5174) and pit-wall's (5173) both load side by side
@@ -233,7 +272,10 @@ npm package names must be lowercase, for example `iracing-logbook-relay`.
 ## Open questions
 - "every 2 hours at :15" doesn't say even or odd hours. Assume even (from 00:00 GMT) and check against the in-game race list.
 - Store `UNRANKED` as its own category, or skip it?
-- pit-wall's scraper hardcodes `"2026 Season"` and will find nothing once 2027 S1 is live. Port the `/\d{4} Season/` fix there too (Part 2, rule 6).
+- **pit-wall's scraper is broken now.** It hardcodes `"2026 Season"`, and 2027 S1 went live on 2026-12-15, so it finds nothing. Port the title-from-contents fix there too (Part 2, rule 6).
+- **Unpushed work on the home dev PC?** GitHub's last commit is `b5ef52c` (2026-12-13 17:12). In that commit `relay/package-lock.json` has `ws` and `simple-oauth2` but `relay/package.json` doesn't. Commit and push from home, then pull on the laptop, before more relay work. The laptop also has no `.env`; copy it by hand if the relay needs to run there.
+- **Special events** (`2026 THE Production Car Challenge`, the Chili Bowl, Porsche Esports Supercup qualifiers) are in the season PDF as normal series. Show them on the schedule, or keep them for the special events work?
+- **The year-long 2026 series** (NASCAR iRacing Series Open/Fixed, Modified Tour, SLM Tour, Dirt 410 Tour, Dirt SLM Tour, WoO PQS) are in S4 but not 2027 S1. Check whether they come back when the 2027 versions are announced.
 - Case-insensitive login (`lower(username) = lower($1)`)? Only safe if pit-wall can't have two usernames differing by case.
 - Switch `DATABASE_URL` to `sslmode=verify-full`? `db.js` already handles it, and it silences the `pg` warning.
 
